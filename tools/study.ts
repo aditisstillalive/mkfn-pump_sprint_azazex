@@ -28,12 +28,13 @@ interface Coin {
   created: number;
   ticks: Tick[];
   completeSlot: number | null;
+  creator: string;
 }
 
 const coins = new Map<string, Coin>();
 for (const e of ds.events) {
   if (e.event === 'CreateEvent') {
-    coins.set(e.mint, { mint: e.mint, created: e.slot, ticks: [], completeSlot: null });
+    coins.set(e.mint, { mint: e.mint, created: e.slot, ticks: [], completeSlot: null, creator: e.creator });
     continue;
   }
   const c = coins.get(e.mint);
@@ -64,6 +65,10 @@ interface Exit {
   trail: number;
   stop: number;
   hold: number;
+  /** Leave (2 slots later) after one sell takes this share of the reserve before it; 0 = off. */
+  shock?: number;
+  /** Leave (2 slots later) once the coin's creator sells. */
+  creatorOut?: boolean;
 }
 
 /** Return in SOL of a 1 SOL buy entering at the first tick at or after `at`, managed by `x`. */
@@ -73,12 +78,17 @@ function ride(c: Coin, at: number, x: Exit): number | null {
   if (c.completeSlot !== null && c.completeSlot <= at) return null;
   const entry = c.ticks[i]!.px;
   let peak = entry;
+  let leaveAt = Infinity;
   for (; i < c.ticks.length; i++) {
     const t = c.ticks[i]!;
     if (c.completeSlot !== null && t.slot >= c.completeSlot) break;
     const m = t.px / entry;
     if (t.px > peak) peak = t.px;
-    if (m >= x.tp || m <= 1 - x.stop || t.px <= peak * (1 - x.trail) || t.slot - at >= x.hold) {
+    if (!t.buy && leaveAt === Infinity) {
+      if ((x.shock ?? 0) > 0 && t.sol >= x.shock! * (t.rq + t.sol)) leaveAt = t.slot + 2;
+      if (x.creatorOut && t.user === c.creator) leaveAt = t.slot + 2;
+    }
+    if (t.slot >= leaveAt || m >= x.tp || m <= 1 - x.stop || t.px <= peak * (1 - x.trail) || t.slot - at >= x.hold) {
       return (1 - FEE) * m * (1 - FEE) - 1 - 2 * TX;
     }
   }
@@ -186,6 +196,14 @@ const exits: [string, Exit][] = late
       ['ride st20 tr99', { tp: 99, trail: 0.99, stop: 0.2, hold: 1e9 }],
       ['ride st30 tr40', { tp: 99, trail: 0.4, stop: 0.3, hold: 1e9 }],
       ['ride st15 tr25 h1500', { tp: 99, trail: 0.25, stop: 0.15, hold: 1500 }],
+    ]
+  : process.argv.includes('--shock')
+  ? [
+      ['tp1.6 tr40 st30 h200', { tp: 1.6, trail: 0.4, stop: 0.3, hold: 200 }],
+      ['  + shock 10%', { tp: 1.6, trail: 0.4, stop: 0.3, hold: 200, shock: 0.1 }],
+      ['  + shock 16%', { tp: 1.6, trail: 0.4, stop: 0.3, hold: 200, shock: 0.16 }],
+      ['  + shock 25%', { tp: 1.6, trail: 0.4, stop: 0.3, hold: 200, shock: 0.25 }],
+      ['  + creator out', { tp: 1.6, trail: 0.4, stop: 0.3, hold: 200, creatorOut: true }],
     ]
   : [
   ['tp1.5 tr40 st30 h200', { tp: 1.5, trail: 0.4, stop: 0.3, hold: 200 }],

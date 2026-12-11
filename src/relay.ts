@@ -59,6 +59,8 @@ export interface RelayParams {
   runnerHold: number;
   /** At or above this reserve (SOL) the trail and timers stand down: completion pays the top. */
   rideLevel: number;
+  /** SHOCK: one recorded sell taking at least this share of the reserve before it sends the whole position out (0 = off). */
+  shock: number;
   /** Stake multiplier, and the BRAKE's drawdown budget (fraction of the high-water mark). */
   stakeScale: number;
   brakeAt: number;
@@ -93,6 +95,7 @@ export const BASE_PARAMS: RelayParams = {
   runnerTrail: 0.3,
   runnerHold: 400,
   rideLevel: 75,
+  shock: 0,
   stakeScale: 1,
   brakeAt: 0.35,
   coinCap: 10,
@@ -130,6 +133,8 @@ export interface RelayStats {
   harvests: number;
   braked: number;
   deepest: number;
+  /** Coins whose finished leg bought 0.01 SOL or more (the minimum bar counts 20). */
+  barCoins: number;
   exits: Record<string, number>;
 }
 
@@ -144,7 +149,7 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
   /** Coins whose finished leg bought 0.01 SOL or more: the quota's count. */
   const tripped = new Set<string>();
   const probed = new Set<string>();
-  const stats: RelayStats = { rungs: p.rungs.map(() => 0), adds: 0, probes: 0, harvests: 0, braked: 0, deepest: 0, exits: {} };
+  const stats: RelayStats = { rungs: p.rungs.map(() => 0), adds: 0, probes: 0, harvests: 0, braked: 0, deepest: 0, barCoins: 0, exits: {} };
   const tally = (why: string) => (stats.exits[why] = (stats.exits[why] ?? 0) + 1);
   let highWater = 0n;
 
@@ -176,9 +181,15 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
 
     // TAPE and RUNGS: fold the events in and collect the rungs that fire on this batch.
     const fired: { t: CoinTape; rung: number }[] = [];
+    /** Coins hit by a shock sell in this batch. */
+    const shocked = new Set<string>();
     for (const e of batch.events) {
       const t = tape.fold(e);
       if (t === null || e.event !== 'TradeEvent') continue;
+      if (p.shock > 0 && !e.is_buy) {
+        const sold = Number(e.sol_amount) / 1e9;
+        if (sold >= p.shock * (t.reserve + sold)) shocked.add(e.mint);
+      }
       while (t.nextRung < p.rungs.length && t.reserve >= p.rungs[t.nextRung]!.level) {
         const r = p.rungs[t.nextRung]!;
         const age = tape.age(t, e.slot);
@@ -207,7 +218,10 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
     }
     for (const [mint, leg] of [...legs]) {
       if (state.positions.has(mint) || flight.has(mint) || leg.queued > 0n) continue;
-      if (leg.cost >= MIN_TRIP) tripped.add(mint);
+      if (leg.cost >= MIN_TRIP) {
+        tripped.add(mint);
+        stats.barCoins = tripped.size;
+      }
       legs.delete(mint);
     }
 
@@ -295,6 +309,7 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
         let why: string | null = null;
         if (leg.probe) why = since >= p.probeHold ? 'probe' : null;
         else if (multiple <= 1 - p.stop) why = 'stop';
+        else if (!riding && shocked.has(mint)) why = 'shock';
         else if (!riding && px <= leg.peakPx * (1 - trail)) why = leg.harvested ? 'runner-trail' : 'trail';
         else if (!riding && since >= hold) why = leg.harvested ? 'runner-timer' : 'timer';
         if (why !== null) {
