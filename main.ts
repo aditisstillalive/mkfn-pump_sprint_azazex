@@ -34,6 +34,7 @@ function audit(p: RelayParams): string[] {
   if (!(p.brakeAt > 0 && p.brakeAt < DRAWDOWN_BAR)) bad.push(`brake at ${p.brakeAt} is not inside the ${DRAWDOWN_BAR} drawdown bar`);
   if (!(p.coinCap > 0 && p.coinCap <= p.bookCap && p.bookCap <= 10)) bad.push('exposure caps must satisfy 0 < coin <= book <= 10 SOL of capital');
   if (!(p.harvestShare > 0 && p.harvestShare <= 1 && p.harvestAt > 1)) bad.push('harvest must sell a share in (0, 1] above cost');
+  if (!(p.shock >= 0 && p.shock < 1 && Number.isInteger(p.shockKeep) && p.shockKeep >= 0)) bad.push('shock must be a reserve share in [0, 1) kept a whole number of slots');
   return bad;
 }
 

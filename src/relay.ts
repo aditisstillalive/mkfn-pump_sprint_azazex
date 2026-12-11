@@ -61,6 +61,8 @@ export interface RelayParams {
   rideLevel: number;
   /** SHOCK: one recorded sell taking at least this share of the reserve before it sends the whole position out (0 = off). */
   shock: number;
+  /** Slots a shock mark lasts: exits and blocks buys on the coin until then. */
+  shockKeep: number;
   /** Stake multiplier, and the BRAKE's drawdown budget (fraction of the high-water mark). */
   stakeScale: number;
   brakeAt: number;
@@ -96,6 +98,7 @@ export const BASE_PARAMS: RelayParams = {
   runnerHold: 400,
   rideLevel: 75,
   shock: 0,
+  shockKeep: 4,
   stakeScale: 1,
   brakeAt: 0.35,
   coinCap: 10,
@@ -149,18 +152,26 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
   /** Coins whose finished leg bought 0.01 SOL or more: the quota's count. */
   const tripped = new Set<string>();
   const probed = new Set<string>();
+  /** Slot until which a coin counts as shocked. */
+  const shockedUntil = new Map<string, number>();
+  /** Rungs that fired while the coin's probe was on its way out: they open once the probe closes. */
+  const deferred = new Map<string, { rung: number; slot: number }>();
   const stats: RelayStats = { rungs: p.rungs.map(() => 0), adds: 0, probes: 0, harvests: 0, braked: 0, deepest: 0, barCoins: 0, exits: {} };
   const tally = (why: string) => (stats.exits[why] = (stats.exits[why] ?? 0) + 1);
   let highWater = 0n;
 
   const onBatch = (state: BotState, batch: Batch): OrderInput[] => {
-    // Reserves with our own trades in them (the engine's marks) for every coin held or in flight.
+    // Reserves: the post-event curve (state.curves, folded from this batch's events), unless the engine
+    // sent a mark at least as fresh. A mark carries our own trades' offset, which the engine values
+    // with; a mark older than the curve's last trade is stale and loses to the curve.
     const marks = new Map<string, Mark>();
     for (const m of batch.marks) marks.set(m.mint, m);
     const reservesOf = (mint: string): { vq: bigint; vt: bigint; rq: bigint } | null => {
-      const m = marks.get(mint);
-      if (m !== undefined) return { vq: BigInt(m.virtual_quote_reserves), vt: BigInt(m.virtual_token_reserves), rq: BigInt(m.real_quote_reserves) };
       const c = state.curves.get(mint);
+      const m = marks.get(mint);
+      if (m !== undefined && (c === undefined || m.slot >= c.reserves_slot)) {
+        return { vq: BigInt(m.virtual_quote_reserves), vt: BigInt(m.virtual_token_reserves), rq: BigInt(m.real_quote_reserves) };
+      }
       return c === undefined ? null : { vq: c.virtual_quote_reserves, vt: c.virtual_token_reserves, rq: c.real_quote_reserves };
     };
     const priceOf = (mint: string): number => {
@@ -181,14 +192,13 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
 
     // TAPE and RUNGS: fold the events in and collect the rungs that fire on this batch.
     const fired: { t: CoinTape; rung: number }[] = [];
-    /** Coins hit by a shock sell in this batch. */
-    const shocked = new Set<string>();
     for (const e of batch.events) {
       const t = tape.fold(e);
       if (t === null || e.event !== 'TradeEvent') continue;
       if (p.shock > 0 && !e.is_buy) {
         const sold = Number(e.sol_amount) / 1e9;
-        if (sold >= p.shock * (t.reserve + sold)) shocked.add(e.mint);
+        // The mark lasts shockKeep slots, so a clip that fills after the shock still goes out.
+        if (sold >= p.shock * (t.reserve + sold)) shockedUntil.set(e.mint, e.slot + p.shockKeep);
       }
       while (t.nextRung < p.rungs.length && t.reserve >= p.rungs[t.nextRung]!.level) {
         const r = p.rungs[t.nextRung]!;
@@ -205,9 +215,16 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
       if (f.side === 'buy' && f.status === 'filled') leg.cost += BigInt(f.quote_lamports);
       if (leg.harvestId !== null && f.client_id === leg.harvestId) {
         leg.harvestId = null;
-        if (f.status === 'filled') leg.harvested = true;
+        if (f.status === 'filled') {
+          leg.harvested = true;
+          // The runner's clocks start when the harvest fills, not when it was sent.
+          leg.clockSlot = batch.slot;
+          leg.peakPx = priceOf(f.mint);
+        }
       }
     }
+    for (const [mint, until] of [...shockedUntil]) if (until < batch.slot) shockedUntil.delete(mint);
+    const shocked = (mint: string): boolean => shockedUntil.has(mint);
 
     const flight = new Map<string, { buy: bigint; sell: boolean }>();
     for (const o of state.pending.values()) {
@@ -243,7 +260,10 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
 
     const caps = state.hello.caps;
     let free = state.freeCashLamports();
+    // Open slots: the engine counts mints held or with a buy pending; a leg whose first clip has not
+    // gone out yet holds a slot too, or a later rung could open a sixth coin.
     let openSlots = caps.max_open_positions - state.committedPositionCount();
+    for (const [mint, leg] of legs) if (leg.queued > 0n && !state.positions.has(mint) && !(flight.get(mint)?.buy ?? 0n)) openSlots--;
     const orders: OrderInput[] = [];
     const room = () => orders.length < caps.max_orders_per_batch;
     /** Every open leg will need one sell's tx fee: buys leave that much cash untouched. */
@@ -260,6 +280,16 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
       return h === undefined || h.cost_lamports === 0n ? 1 : Number(valueOf(mint, h.token_amount)) / Number(h.cost_lamports);
     };
 
+    // A rung deferred behind a closing probe opens once the probe's leg is gone, within the build window.
+    for (const [mint, d] of [...deferred]) {
+      const t = tape.get(mint);
+      if (batch.slot - d.slot > p.buildWindow || t.complete) deferred.delete(mint);
+      else if (!legs.has(mint)) {
+        deferred.delete(mint);
+        fired.push({ t, rung: d.rung });
+      }
+    }
+
     // RUNGS -> legs: a fired rung opens a leg, or adds to the one already open.
     for (const { t, rung } of fired) {
       const r = p.rungs[rung]!;
@@ -268,8 +298,16 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
         stats.braked++;
         continue;
       }
+      // A coin under a shock mark takes no new stake.
+      if (shocked(t.mint)) continue;
       const leg = legs.get(t.mint);
       if (leg !== undefined) {
+        // A probe on its way out must not use up a real rung: hold the rung until the probe closes.
+        if (leg.probe && flight.get(t.mint)?.sell) {
+          const prior = deferred.get(t.mint);
+          if (prior === undefined || p.rungs[prior.rung]!.stake < r.stake) deferred.set(t.mint, { rung, slot: batch.slot });
+          continue;
+        }
         // Never add to a coin on its way out, harvested, or already at its harvest level.
         if (flight.get(t.mint)?.sell || leg.harvestId !== null || leg.harvested || multipleOf(t.mint) >= p.harvestAt) continue;
         leg.clockSlot = batch.slot;
@@ -288,9 +326,11 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
       stats.rungs[rung]!++;
     }
 
-    // HARVEST, exits and BUILDER on every open leg.
+    // Pass 1, HARVEST and exits on every open leg: sells go first, so buys can never take the batch's
+    // order budget from them.
+    /** With harvestShare 1 the harvest is a full exit: nothing rides after it. */
+    const fullExit = p.harvestShare >= 1;
     for (const [mint, leg] of legs) {
-      if (!room()) break;
       const t = tape.get(mint);
       if (t.complete) {
         leg.queued = 0n;
@@ -298,44 +338,47 @@ export function createRelay(p: RelayParams = BASE_PARAMS): Relay {
       }
       const px = priceOf(mint);
       if (px > leg.peakPx) leg.peakPx = px;
+      // A shock or a harvest stops the build at once, clips not yet sent included.
+      if (shocked(mint) || leg.harvested || leg.harvestId !== null) leg.queued = 0n;
       const held = state.positions.get(mint);
-      const busy = flight.get(mint);
+      if (held === undefined || flight.get(mint)?.sell) continue;
+      if (!room()) break;
       const since = batch.slot - leg.clockSlot;
-      if (held !== undefined && !busy?.sell) {
-        const multiple = multipleOf(mint);
-        const riding = t.reserve >= p.rideLevel;
-        const trail = leg.harvested ? p.runnerTrail : p.trail;
-        const hold = leg.harvested ? p.runnerHold : p.hold;
-        let why: string | null = null;
-        if (leg.probe) why = since >= p.probeHold ? 'probe' : null;
-        else if (multiple <= 1 - p.stop) why = 'stop';
-        else if (!riding && shocked.has(mint)) why = 'shock';
-        else if (!riding && px <= leg.peakPx * (1 - trail)) why = leg.harvested ? 'runner-trail' : 'trail';
-        else if (!riding && since >= hold) why = leg.harvested ? 'runner-timer' : 'timer';
-        if (why !== null) {
-          leg.queued = 0n;
-          if (sell(mint, held.token_amount) !== null) tally(why);
-          continue;
-        }
-        if (!leg.probe && !leg.harvested && leg.harvestId === null && multiple >= p.harvestAt) {
-          leg.queued = 0n;
-          const part = p.harvestShare >= 1 ? held.token_amount : (held.token_amount * BigInt(Math.round(p.harvestShare * 10_000))) / BPS;
-          if (part > 0n) {
-            leg.harvestId = sell(mint, part);
-            if (leg.harvestId !== null) {
-              stats.harvests++;
-              // The runner's clocks start at the harvest.
-              leg.clockSlot = batch.slot;
-              leg.peakPx = px;
-            }
-          }
-          continue;
-        }
+      const multiple = multipleOf(mint);
+      const riding = t.reserve >= p.rideLevel;
+      const trail = leg.harvested ? p.runnerTrail : p.trail;
+      const hold = leg.harvested ? p.runnerHold : p.hold;
+      let why: string | null = null;
+      if (leg.probe) why = since >= p.probeHold ? 'probe' : null;
+      // A clip that filled after a full harvest (it was in flight beside the harvest sell) goes straight out.
+      else if (leg.harvested && fullExit) why = 'late-clip';
+      else if (multiple <= 1 - p.stop) why = 'stop';
+      else if (!riding && shocked(mint)) why = 'shock';
+      else if (!riding && px <= leg.peakPx * (1 - trail)) why = leg.harvested ? 'runner-trail' : 'trail';
+      else if (!riding && since >= hold) why = leg.harvested ? 'runner-timer' : 'timer';
+      if (why !== null) {
+        leg.queued = 0n;
+        if (sell(mint, held.token_amount) !== null) tally(why);
+        continue;
       }
-      if (leg.harvested || leg.harvestId !== null || (held !== undefined && multipleOf(mint) >= p.harvestAt)) leg.queued = 0n;
-      // BUILDER: one clip per batch under the depth cap while the run holds up.
+      if (!leg.probe && !leg.harvested && leg.harvestId === null && multiple >= p.harvestAt) {
+        leg.queued = 0n;
+        const part = fullExit ? held.token_amount : (held.token_amount * BigInt(Math.round(p.harvestShare * 10_000))) / BPS;
+        if (part > 0n) {
+          leg.harvestId = sell(mint, part);
+          if (leg.harvestId !== null) stats.harvests++;
+        }
+        continue;
+      }
+      if (multiple >= p.harvestAt) leg.queued = 0n;
+    }
+
+    // Pass 2, BUILDER: one clip per batch per leg under the depth cap while the run holds up.
+    for (const [mint, leg] of legs) {
+      if (!room()) break;
       if (leg.queued <= 0n) continue;
-      if (batch.slot - leg.buildSlot > p.buildWindow || t.reserve < leg.buildLevel * (1 - p.buildAbort) || busy?.sell) {
+      const t = tape.get(mint);
+      if (batch.slot - leg.buildSlot > p.buildWindow || t.reserve < leg.buildLevel * (1 - p.buildAbort) || flight.get(mint)?.sell || orders.some((o) => o.side === 'sell' && o.mint === mint)) {
         leg.queued = 0n;
         continue;
       }
