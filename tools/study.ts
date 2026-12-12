@@ -5,15 +5,19 @@
 // engine port in tools/lab.ts charges it); the point is to rank signal families, per contiguous
 // 3-hour block, before any parameter is tuned.
 //
-//   node tools/study.ts <kit dir>
+//   node tools/study.ts <kit dir> [--late | --shock | --aged] [--data=<kit dir whose dataset to read>]
+//
+// --data reads another kit's events through this kit's loader: a published final kit's six-hour
+// window (8 blocks of 45 minutes) is the out-of-sample check.
 
 const kit = process.argv[2];
 if (kit === undefined) {
-  console.error('usage: node tools/study.ts <kit dir>');
+  console.error('usage: node tools/study.ts <kit dir> [--late | --shock | --aged] [--data=<kit dir>]');
   process.exit(2);
 }
 const sim = await import(`${kit}/baselines/pilot/momentum/tools/sim.ts`);
-const ds = sim.loadDataset(kit);
+const dataKit = process.argv.find((a) => a.startsWith('--data='))?.slice('--data='.length) ?? kit;
+const ds = sim.loadDataset(dataKit);
 
 interface Tick {
   slot: number;
@@ -69,6 +73,8 @@ interface Exit {
   shock?: number;
   /** Leave (2 slots later) once the coin's creator sells. */
   creatorOut?: boolean;
+  /** Leave once the real reserve reaches this (SOL): the doorstep of completion. */
+  rqOut?: number;
 }
 
 /** Return in SOL of a 1 SOL buy entering at the first tick at or after `at`, managed by `x`. */
@@ -88,7 +94,7 @@ function ride(c: Coin, at: number, x: Exit): number | null {
       if ((x.shock ?? 0) > 0 && t.sol >= x.shock! * (t.rq + t.sol)) leaveAt = t.slot + 2;
       if (x.creatorOut && t.user === c.creator) leaveAt = t.slot + 2;
     }
-    if (t.slot >= leaveAt || m >= x.tp || m <= 1 - x.stop || t.px <= peak * (1 - x.trail) || t.slot - at >= x.hold) {
+    if (t.slot >= leaveAt || m >= x.tp || (x.rqOut !== undefined && t.rq >= x.rqOut) || m <= 1 - x.stop || t.px <= peak * (1 - x.trail) || t.slot - at >= x.hold) {
       return (1 - FEE) * m * (1 - FEE) - 1 - 2 * TX;
     }
   }
@@ -126,6 +132,26 @@ const dip = (proof: number, buyers: number, d: number, maxAge: number): Signal =
   return null;
 };
 
+/**
+ * Aged dip: a coin at least `minAge` slots old whose reserve has peaked at `proof`+ SOL with
+ * `buyers`+ distinct buyers, then given back `d` of that peak reserve but still holds `floor` SOL;
+ * the first buy after that is the entry (the pullback on a proven, mature curve).
+ */
+const agedDip = (proof: number, buyers: number, minAge: number, d: number, floor: number): Signal => (c) => {
+  const seen = new Set<string>();
+  let peakRq = 0;
+  let dipped = false;
+  for (const t of c.ticks) {
+    if (t.buy) seen.add(t.user);
+    if (t.rq > peakRq) peakRq = t.rq;
+    if (peakRq < proof || seen.size < buyers || t.slot - c.created < minAge) continue;
+    if (t.rq < floor) return null;
+    if (t.rq <= peakRq * (1 - d)) dipped = true;
+    else if (dipped && t.buy) return t.slot;
+  }
+  return null;
+};
+
 /** Flow: within the last `win` slots, net SOL inflow at least `net` and `k`+ distinct buyers, reserve at least `rq`. */
 const flow = (win: number, net: number, k: number, rq: number, maxAge: number): Signal => (c) => {
   let lo = 0;
@@ -152,7 +178,20 @@ const flow = (win: number, net: number, k: number, rq: number, maxAge: number): 
 };
 
 const late = process.argv.includes('--late');
-const families: [string, Signal][] = late
+const aged = process.argv.includes('--aged');
+const families: [string, Signal][] = aged
+  ? [
+      ['brk 10/25/800', breakout(10, 25, 800)],
+      ['brk 24/40/300', breakout(24, 40, 300)],
+      ['aged p30 b40 a1500 d25', agedDip(30, 40, 1500, 0.25, 15)],
+      ['aged p40 b50 a1500 d25', agedDip(40, 50, 1500, 0.25, 20)],
+      ['aged p40 b50 a3000 d35', agedDip(40, 50, 3000, 0.35, 20)],
+      ['aged p50 b60 a1500 d20', agedDip(50, 60, 1500, 0.2, 30)],
+      ['aged p50 b60 a3000 d30', agedDip(50, 60, 3000, 0.3, 25)],
+      ['aged p60 b70 a1500 d20', agedDip(60, 70, 1500, 0.2, 40)],
+      ['aged p60 b70 a4500 d30', agedDip(60, 70, 4500, 0.3, 35)],
+    ]
+  : late
   ? [
       ['brk 35/40/any', breakout(35, 40, 1e9)],
       ['brk 45/50/any', breakout(45, 50, 1e9)],
@@ -191,7 +230,14 @@ if (late) {
     console.log(`reach ${lvl} SOL: ${reach} coins, completed ${done} (${((done / Math.max(1, reach)) * 100).toFixed(0)}%)`);
   }
 }
-const exits: [string, Exit][] = late
+const exits: [string, Exit][] = aged
+  ? [
+      ['tp1.6 tr40 st30 h200', { tp: 1.6, trail: 0.4, stop: 0.3, hold: 200 }],
+      ['doorstep 80 st25', { tp: 99, trail: 0.99, stop: 0.25, hold: 1e9, rqOut: 80 }],
+      ['doorstep 80 st20 tr35 h3000', { tp: 99, trail: 0.35, stop: 0.2, hold: 3000, rqOut: 80 }],
+      ['to completion st30', { tp: 99, trail: 0.99, stop: 0.3, hold: 1e9 }],
+    ]
+  : late
   ? [
       ['ride st20 tr99', { tp: 99, trail: 0.99, stop: 0.2, hold: 1e9 }],
       ['ride st30 tr40', { tp: 99, trail: 0.4, stop: 0.3, hold: 1e9 }],

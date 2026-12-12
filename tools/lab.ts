@@ -9,7 +9,7 @@
 //
 // Settings are judged on the worst window, the p10 and the max drawdown, never on the mean alone.
 //
-//   node tools/lab.ts <kit dir> ['<params json>'] [--boot=30] [--part=h1|h2|both] [--trips=<window>]
+//   node tools/lab.ts <kit dir> ['<params json>'] [--boot=30] [--part=h1|h2|both] [--final=<final kit dir>] [--trips=<window>]
 
 import { BASE_PARAMS, createRelay, type RelayParams } from '../src/relay.ts';
 
@@ -111,11 +111,16 @@ export interface Row {
   trips: any[];
 }
 
-export async function loadLab(kit: string, boot: number, part: string) {
+/**
+ * finalKit: a published final kit (GET /c/<slug>/kit?phase=final) whose dataset is one real six-hour
+ * window none of the tuning saw; it runs whole, as the window `final`, through this kit's engine port.
+ */
+export async function loadLab(kit: string, boot: number, part: string, finalKit?: string) {
   const sim = await import(`${kit}/baselines/pilot/momentum/tools/sim.ts`);
   const ds = sim.loadDataset(kit);
   const hello = sim.makeHello(sim.phaseSeed(SLUG, 'dev', ds.sha256));
   const wins = [...realWindows(ds)];
+  if (finalKit !== undefined) wins.push({ name: 'final', ds: sim.loadDataset(finalKit) });
   if (boot > 0) {
     if (part === 'h1' || part === 'both') wins.push(...bootWindows(ds, boot, 'h1', 1));
     if (part === 'h2' || part === 'both') wins.push(...bootWindows(ds, boot, 'h2', 1));
@@ -140,7 +145,7 @@ const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / Math.max(1, xs.le
 /** One line per group: real windows, then each bootstrap half. */
 export function summarize(rows: Row[]) {
   const real = rows.filter((r) => /^[so]\d$/.test(r.name));
-  const groups: [string, Row[]][] = [['real', real], ['h1', rows.filter((r) => r.name.startsWith('h1b'))], ['h2', rows.filter((r) => r.name.startsWith('h2b'))]];
+  const groups: [string, Row[]][] = [['real', real], ['final', rows.filter((r) => r.name === 'final')], ['h1', rows.filter((r) => r.name.startsWith('h1b'))], ['h2', rows.filter((r) => r.name.startsWith('h2b'))]];
   const out: Record<string, { mean: number; worst: number; p10: number; pos: string; dd: number; minCoins: number }> = {};
   for (const [g, rs] of groups) {
     if (rs.length === 0) continue;
@@ -159,17 +164,17 @@ export function fmtSummary(s: ReturnType<typeof summarize>): string {
 if (import.meta.main) {
   const kit = process.argv[2];
   if (kit === undefined) {
-    console.error("usage: node tools/lab.ts <kit dir> ['<params json>'] [--boot=30] [--part=h1|h2|both] [--trips=<window>]");
+    console.error("usage: node tools/lab.ts <kit dir> ['<params json>'] [--boot=30] [--part=h1|h2|both] [--final=<final kit dir>] [--trips=<window>]");
     process.exit(2);
   }
   const arg = (k: string) => process.argv.find((a) => a.startsWith(`--${k}=`))?.split('=')[1];
   const overrides: Partial<RelayParams> = process.argv[3]?.startsWith('{') ? JSON.parse(process.argv[3]) : {};
   const { PARAMS } = await import('../params.ts');
-  const lab = await loadLab(kit, Number(arg('boot') ?? 0), arg('part') ?? 'both');
+  const lab = await loadLab(kit, Number(arg('boot') ?? 0), arg('part') ?? 'both', arg('final'));
   const rows = run(lab, { ...PARAMS, ...overrides });
   const tripsFor = arg('trips');
   for (const r of rows) {
-    if (!/^[so]\d$/.test(r.name) && !process.argv.includes('--all')) continue;
+    if (!/^[so]\d$|^final$/.test(r.name) && !process.argv.includes('--all')) continue;
     console.log(
       `${r.name.padEnd(6)} net ${r.net.toFixed(3).padStart(8)}  ex-top3 ${r.exTop3.toFixed(3).padStart(8)}  coins ${String(r.coins).padStart(3)}  dd ${r.dd.toFixed(3)}  rungs ${r.stats.rungs.join('/')} adds ${r.stats.adds} probes ${r.stats.probes} harvests ${r.stats.harvests} exits ${JSON.stringify(r.stats.exits)}`,
     );

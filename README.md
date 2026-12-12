@@ -86,6 +86,50 @@ pass 3 code, on the dev day (20 bootstrap windows a half):
 It stays at 24 x 1 only if it also holds on an unseen contiguous window (the sibling bounty's final
 day, once its dataset is published); otherwise the stake comes down or the rung becomes the band.
 
+## Out of sample: the sibling bounty's final window (pass 4)
+
+The sibling bounty (same dataset, rules and engine) published its final kit
+(`GET /c/<slug>/kit?phase=final`): one real six-hour window, 2026-12-11 18:25Z to 2026-12-12 00:26Z,
+36,294 events, that none of the tuning had seen. `tools/lab.ts --final=<final kit>` runs it whole
+through the engine port. On that window only 506 of 2,513 entries finished positive; rank 1 made
++3.74 SOL, rank 10 +1.87, rank 50 +0.41.
+
+The pass 3 settings lost -2.65 SOL there (max DD 0.29): four 24 SOL mid-rung buys dumped through
+the value stop. No mid-rung level held, and a tighter stop did not help (the dumps gap through it):
+
+| Mid rung on the final window | 22 x 1 | 24 x 1 | 26 x 1 | band 22/24/26 | 24 x 0.75 | 24 x 0.5 | none |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Net PnL | -1.04 | -2.65 | -1.90 | -1.78 | -2.22 | -1.62 | +0.40 |
+
+So the mid stake came down. Worst window over everything (7 dev slices, the final, 30 + 30
+bootstraps), with the early rung at stake 1 unless noted:
+
+| Setting | Real worst | Final | h1 worst / p10 | h2 worst / p10 | Max DD | Real mean | Worst of all |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Pass 3: early 0.5, mid 24 x 1 | -1.56 | -2.65 | -0.07 / +0.60 | +0.50 / +1.19 | 0.29 | 2.83 | -2.65 |
+| No mid rung | -0.10 | +0.53 | -0.82 / +0.02 | -1.16 / -0.68 | 0.17 | 0.89 | -1.16 |
+| **Mid 24 x 0.25 (pass 4)** | **-0.26** | **-0.07** | **-0.31 / +0.13** | **-0.54 / -0.01** | **0.16** | **1.35** | **-0.54** |
+| Mid 24 x 0.5 | -0.76 | -1.48 | +0.15 / +0.37 | +0.04 / +0.32 | 0.18 | 1.94 | -1.48 |
+
+Pass 4 per window (SOL):
+
+| Window | s1 | s2 | s3 | s4 | o1 | o2 | o3 | final |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Net PnL | +1.30 | +2.20 | +1.50 | +0.60 | +2.40 | +1.68 | -0.26 | -0.07 |
+| Without best 3 coins | +0.15 | -0.24 | -0.35 | -0.96 | -0.15 | +0.11 | -0.92 | -1.07 |
+| Coins | 31 | 31 | 36 | 32 | 32 | 32 | 32 | 31 |
+| Max drawdown | 0.04 | 0.06 | 0.06 | 0.12 | 0.07 | 0.03 | 0.07 | 0.10 |
+
+The final window picked between options fixed before it was opened (cut the mid stake, or band it),
+so it is no longer fully unseen.
+
+Dip buying on proven, aged curves (the idea most of that final's top public titles describe) was
+studied too (`tools/study.ts --aged`): a coin 10-30 minutes old whose reserve peaked at 30-60 SOL
+with 40-70 buyers, gave back 20-35% of it and drew a buy, exited by take-profit, at an 80 SOL
+doorstep, or at completion. On the dev day every variant lost with every exit (-0.9 to -5.1 SOL per
+1 SOL stake). On the final window the completion rides made +1.2 to +1.8, nearly all from one coin.
+The younger dip family lost on both. It does not beat the relay across the windows, so it is not built.
+
 ## Results on the kit's grader (`grade-local --driver docker`, dev day, 24 h)
 
 | Pass | Net PnL | 90% interval | Without best 3 coins | Coins | Max DD | At 2x fees |
@@ -93,15 +137,16 @@ day, once its dataset is published); otherwise the stake comes down or the rung 
 | 1 | +12.00 | +2.10 .. +21.92 | +5.88 | 74 | 0.26 | +8.64 |
 | 2 | +11.66 | +4.07 .. +19.82 | +5.81 | 67 | 0.12 | +8.82 |
 | 3 | +12.86 | +5.40 .. +21.18 | +6.91 | 62 | 0.08 | +10.21 |
+| 4 | +5.64 | +1.95 .. +9.83 | +2.87 | 62 | 0.09 | +4.10 |
 
 Both executions reproduce byte for byte on every pass.
 
 ## Research tools (never run by the entry)
 
-- `tools/study.ts <kit>`: signal families (breakout, dip, rolling flow, late-curve rides) per contiguous 3-hour block
+- `tools/study.ts <kit> [--late | --shock | --aged] [--data=<kit>]`: signal families (breakout, dip, aged dip, rolling flow, late-curve rides) per contiguous block; `--data` reads another kit's events, such as a published final
 - `tools/sweep.ts <kit> '<base json>' '<axes json>'`: one axis at a time over the same windows
-- `tools/lab.ts <kit> ['<params json>'] [--boot=n]`: the strategy through the kit's engine port on the
-  dev day's 6-hour slices, offset slices, and bootstrap 6-hour windows built from each contiguous half
+- `tools/lab.ts <kit> ['<params json>'] [--boot=n] [--final=<final kit>]`: the strategy through the kit's engine port on the
+  dev day's 6-hour slices, offset slices, bootstrap 6-hour windows built from each contiguous half, and a published final window
 
 ## License
 
